@@ -1,0 +1,151 @@
+name: Render engine video (Blender)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: "Cycles samples per frame"
+        default: "32"
+      chunks:
+        description: "Frame-range chunks (matrix size, keep <= 20)"
+        default: "16"
+      preview_only:
+        description: "Only render 6 preview stills (fast scene check)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# 720x1280, 24 fps, 1248 frames = 52 s. A quick preview job renders 6
+# low-res stills first so scene errors surface in minutes; the full render
+# is then split into parallel matrix jobs (no job nears the 6-hour limit),
+# and a final job encodes video + narration (1.5 s lead-in) + subtitles.
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender > /dev/null
+          blender --version | head -1
+      - name: Render preview stills
+        run: |
+          mkdir -p preview
+          blender -b --factory-startup -noaudio \
+            --python scene/build_scene.py -- \
+            --preview --out preview/
+          ls -lh preview/
+          test "$(ls preview/*.png | wc -l)" -eq 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-stills
+          path: preview/
+          retention-days: 14
+      - name: Publish preview stills as a release (public download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="preview-${{ github.run_id }}"
+          gh release create "$tag" preview/*.png \
+            --title "Preview stills ${{ github.run_id }}" \
+            --notes "6 preview stills from commit ${{ github.sha }}" || \
+          gh release upload "$tag" preview/*.png --clobber
+
+  plan:
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.preview_only) || contains(github.event.head_commit.message, '[render-full]') }}
+    needs: preview
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.make.outputs.matrix }}
+    steps:
+      - id: make
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math, os
+          total, chunks = 1248, int(os.environ.get("CHUNKS", "16"))
+          size = math.ceil(total / chunks)
+          ranges = [{"start": s + 1, "end": min(s + size, total)}
+                    for s in range(0, total, size)]
+          print("matrix=" + json.dumps({"include": ranges}))
+          PY
+        env:
+          CHUNKS: ${{ inputs.chunks || '16' }}
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender > /dev/null
+          blender --version | head -1
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        env:
+          SAMPLES: ${{ inputs.samples || '32' }}
+        run: |
+          mkdir -p frames
+          blender -b --factory-startup -noaudio \
+            --python scene/build_scene.py -- \
+            --start ${{ matrix.start }} --end ${{ matrix.end }} \
+            --samples "$SAMPLES" --out frames/
+          ls frames | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}-${{ matrix.end }}
+          path: frames/
+          retention-days: 7
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: frames
+          merge-multiple: true
+      - name: Encode video with narration and subtitles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
+          count="$(ls frames/*.png | wc -l)"
+          echo "frames: $count"
+          test "$count" -eq 1248
+          base64 -d assets/narasi.mp3.b64 > /tmp/narasi.mp3
+          ffmpeg -y -framerate 24 -i frames/frame_%04d.png \
+            -itsoffset 1.5 -i /tmp/narasi.mp3 \
+            -vf "subtitles=assets/subtitle.ass" \
+            -map 0:v -map 1:a \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -preset medium \
+            -c:a aac -t 52 dari-nol-menjadi-mesin-blender.mp4
+          ffprobe -v error -show_entries format=duration \
+            -show_entries stream=width,height,r_frame_rate,codec_name \
+            dari-nol-menjadi-mesin-blender.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dari-nol-menjadi-mesin-blender
+          path: dari-nol-menjadi-mesin-blender.mp4
+          retention-days: 14
+      - name: Publish final video as a release (public download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="video-${{ github.run_id }}"
+          gh release create "$tag" dari-nol-menjadi-mesin-blender.mp4 \
+            --title "Dari Nol Menjadi Mesin (Blender render)" \
+            --notes "720x1280, 52s, commit ${{ github.sha }}" || \
+          gh release upload "$tag" dari-nol-menjadi-mesin-blender.mp4 --clobber
