@@ -16,7 +16,8 @@ frame-range matrix jobs on GitHub Actions, then assembled with narration
   first run to verify framing/materials before committing to a full render.
 
 ## Status
-Prepared locally; NOT pushed. Rendering requires a GitHub repository:
-public repos get free standard runners; private repos consume Actions minutes.
-First CI run should use `preview_only=true` and inspect the 6 stills
-(framing, exploded heights, cutaway transparency, material exposure).
+Preview run 50647688970 succeeded; the 6 stills (release
+preview-50647688970) were inspected: exploded view and cutaway read clearly,
+framing is tight but the engine stays in frame, and the grain is from the
+8-sample preview (full render uses 32 samples + denoising). Full render
+triggered by this commit.
